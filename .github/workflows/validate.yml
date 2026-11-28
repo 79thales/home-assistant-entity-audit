@@ -21,6 +21,24 @@ jobs:
           python -m pip install "$requirement"
       - name: Run compatibility checks without skipping HA
         run: python -m scripts.check_ha_imports
+      - name: Test config flow with the exact official HA plugin
+        run: |
+          # Resolve the version already installed by this job so both tests use one runtime.
+          version="$(python -c 'from importlib.metadata import version; print(version("homeassistant"))')"
+          python -m pip install "homeassistant==$version" "pytest-homeassistant==$version"
+          # The real config flow loads frontend. Install its requirements from this exact core.
+          python - <<'PY'
+          import json
+          import subprocess
+          import sys
+          from pathlib import Path
+          import homeassistant.components.frontend as frontend
+
+          manifest = json.loads(Path(frontend.__file__).with_name("manifest.json").read_text())
+          subprocess.check_call([sys.executable, "-m", "pip", "install", *manifest["requirements"]])
+          PY
+          python -m pip check
+          python -m pytest -q -p no:respx -o asyncio_mode=auto -o asyncio_default_fixture_loop_scope=function tests_homeassistant
 
   quality:
     runs-on: ubuntu-latest
