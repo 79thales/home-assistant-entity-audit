@@ -21,6 +21,13 @@ jobs:
           python -m pip install "$requirement"
       - name: Run compatibility checks without skipping HA
         run: python -m scripts.check_ha_imports
+      - name: Test config flow with the exact official HA plugin
+        run: |
+          # Resolve the version already installed by this job so both tests use one runtime.
+          version="$(python -c 'from importlib.metadata import version; print(version("homeassistant"))')"
+          python -m pip install "homeassistant==$version" "pytest-homeassistant==$version"
+          python -m pip check
+          python -m pytest -q tests_homeassistant
 
   quality:
     runs-on: ubuntu-latest
