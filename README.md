@@ -15,6 +15,32 @@ HACS displays documentation for the installed version. The unified header is inc
 
 Entity Audit is a HACS-compatible custom integration that gives administrators one searchable view of all Home Assistant entities. Auditing is opt-in per entity: only selected state changes are stored by this integration.
 
+## Print labels
+
+Open **Print labels**, check the devices to include and choose a Brother printer,
+roll and layout. The sample shows the PDF artwork in reading orientation.
+Direct printing uses the printer's printable area and can differ at the margins.
+Only checked devices matching the current filters are sent, once per IP.
+Use **Clear selection** to clear hidden choices too. Changing the title color
+(VC-500W) or text fields affects Brother labels only. QR codes retain the full
+payload. A4 uses its own dimensions. Session history can reselect a device
+for printing with the current settings. Acceptance does not prove delivery.
+
+**Overview** links to device cards, issues, repositories and local ZIP comparison.
+Starred devices, ignored issues, saved filters and column choices stay in this
+browser per HA user. Ignoring an issue does not change auditing. Issues highlight
+unavailability lasting a day and repeated incidents (three recorded starts in
+24 hours within the last 500 retained events). Button unknown states are
+informational. History estimates use matching consecutive events only and
+cannot detect every gap. **Where used** scans readable automations and scripts
+on demand. Dynamic references may be absent.
+
+**Compare ZIPs** reads two original uncompressed format 1 snapshots locally
+(up to 32 MB each). It compares object indexes, entire restore YAML files,
+entity IPs, integration versions and missing reference counts. A YAML-only
+change may not identify an individual object. Marketplace update entities
+take precedence over legacy HACS. Runtime versions require a matching manifest.
+
 ## Features
 
 - lists runtime entities and entries from the entity registry, including disabled and registry-only entries;
@@ -28,7 +54,7 @@ Entity Audit is a HACS-compatible custom integration that gives administrators o
 - adds separate Automations and Scripts categories with runtime status and state filters; item names open their native Home Assistant editor;
 - exports the currently filtered automation or script inventory as UTF-8 CSV or sanitized YAML; automation exports identify the current enabled, disabled, unavailable, or registry-disabled status;
 - exports a safe `configuration.yaml` include snippet separately and can create a read-only configuration-backup ZIP with validated `automations.yaml` and `scripts.yaml`, machine-readable automation states, dependency diagnostics, and runtime inventories;
-- creates a downloadable A4 PDF label sheet for the currently filtered devices with an IP address, deduplicated by IP address, including manufacturer, area, IP, and MAC address; configure the label dimensions and variant in the integration settings, then open, save, print, or share the generated PDF;
+- creates a downloadable A4 PDF label sheet for checked, visible devices with an IP address, deduplicated by IP address, including manufacturer, area, IP, and MAC address; configure the label dimensions and variant in the integration settings, then open, save, print, or share the generated PDF;
 - offers text-only, text-with-QR, and QR-only label variants; QR payloads contain the complete label data and are generated locally in the browser;
 - offers Brother QL-820NWB PDF profiles for DK-11209 (62 × 29 mm), DK-11201 (29 × 90 mm), DK-11202 (62 × 100 mm), and continuous DK-22205 (62 mm) / DK-22210 (29 mm) rolls with a selectable 30–300 mm cut length; each device gets one page at the physical media size, using the configured label variant;
 - offers Brother VC-500W PDF profiles for CZ-1001 (9 mm), CZ-1002 (12 mm), CZ-1003 (19 mm), CZ-1004 (25 mm), and CZ-1005 (50 mm) continuous rolls with a selectable 30–300 mm cut length and 313 dpi artwork; narrow rolls use a two-column text layout and require text-only mode below 25 mm;

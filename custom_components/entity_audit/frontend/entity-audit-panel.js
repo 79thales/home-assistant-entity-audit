@@ -11,7 +11,20 @@ class EntityAuditPanel extends HTMLElement {
     this._area = "";
     this._domain = "";
     this._audit = "";
-    this._category = "entities";
+    this._category = "labels";
+    this._picked = new Set();
+    this._stars = new Set();
+    this._ignored = new Set();
+    this._folded = new Set();
+    this._columns = [];
+    this._saved = [];
+    this._shown = 100;
+    this._fields = ["IP","MAC","Manufacturer","Area"];
+    this._hidden = new Set();
+    this._ink = "Black";
+    this._rotateLabel = false;
+    this._jobs = [];
+    this._printed = new Map();
     this._hacsRepositories = [];
     this._hacsAvailable = null;
     this._hacsLoaded = false;
@@ -76,6 +89,7 @@ class EntityAuditPanel extends HTMLElement {
   set hass(value) {
     this._hass = value;
     if (!this._loaded) {
+      this._preferences();
       this._loaded = true;
       this._load();
     }
@@ -107,12 +121,13 @@ class EntityAuditPanel extends HTMLElement {
         this._hass.callWS({ type: "entity_audit/list_entities" }),
         this._hass.callWS({ type: "entity_audit/get_settings" }),
       ]);
+      this._revokeLabelPdf();
       this._entities = entities;
       this._activityEnabled = settings.activity_log_enabled;
       this._cameraWaitSeconds = settings.camera_wait_seconds;
       this._labelWidth = settings.label_width_mm;
       this._labelHeight = settings.label_height_mm;
-      this._labelVariant = settings.label_variant;
+      if (!this._printingLabels && !this._buildingLabels) this._labelVariant = settings.label_variant;
       this._brotherPrinters = settings.brother_printers || {};
       // Šablony jsou sdílené v HA. Nedostupnost API nesmí skrýt seznam entit.
       try { this._labelTemplates = await this._hass.callWS({ type: "entity_audit/list_label_templates" }); }
@@ -149,6 +164,19 @@ class EntityAuditPanel extends HTMLElement {
       const result = await this._hass.callWS({ type: "entity_audit/list_hacs_repositories" });
       this._hacsAvailable = Boolean(result.available);
       this._hacsRepositories = Array.isArray(result.repositories) ? result.repositories : [];
+      // Resolve only exact, unique GitHub repository matches. Titles and
+      // slugs are not reliable integration identities. Missing data stays blank.
+      const manifests = await this._hass.callWS({type:"manifest/list"}).catch(()=>[]);
+      const repo = url => /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)(?:\/|$)/i.exec(url || "")?.[1];
+      for (const item of this._hacsRepositories) {
+        item.repository ||= repo(item.release_url);
+        const matches = manifests.filter(m => item.domain ? m.domain===item.domain :
+          item.repository && [m.documentation,m.issue_tracker].some(url=>repo(url)?.toLowerCase()===item.repository.toLowerCase()));
+        if (matches.length===1) {
+          item.domain=matches[0].domain;
+          item.runtime_version=matches[0].version;
+        }
+      }
       this._hacsLoaded = true;
     } catch (error) {
       this._categoryError = error.message || String(error);
@@ -194,8 +222,14 @@ class EntityAuditPanel extends HTMLElement {
 
   async _setCategory(category) {
     if (category === this._category) return;
+    if (this._printingLabels || this._buildingLabels) { this._render(); return; }
     this._category = category;
+    this._revokeLabelPdf();
+    this._shown=100;
+    this._usage="";
+    this._preferences(true);
     this._filter = "";
+    this._problemOnly=false;
     this._selected = null;
     this._filtersOpen = false;
     if (category === "automations" || category === "scripts") {
@@ -343,7 +377,7 @@ class EntityAuditPanel extends HTMLElement {
   _exportHacsCsv(rows) {
     this._downloadCsv(
       "entity-audit-hacs",
-      ["name", "repository", "category", "domain", "description", "installed_version", "available_version", "update_available", "restart_required"],
+      ["name", "repository", "category", "domain", "description", "installed_version", "available_version", "runtime_version", "update_available", "restart_required"],
       rows.map((repository) => [
         repository.name,
         repository.repository,
@@ -351,9 +385,9 @@ class EntityAuditPanel extends HTMLElement {
         repository.domain,
         repository.description,
         repository.installed_version,
-        repository.available_version,
-        repository.update_available ? "true" : "false",
-        repository.restart_required ? "true" : "false",
+        repository.available_version, repository.runtime_version,
+        repository.update_available == null ? "" : String(repository.update_available),
+        repository.restart_required == null ? "" : String(repository.restart_required),
       ])
     );
     this._recordActivity("hacs_csv_exported", "info", String(rows.length));
@@ -1247,6 +1281,13 @@ class EntityAuditPanel extends HTMLElement {
       const deviceInventory = this._backupDeviceInventory(this._entities);
       const areaInventory = this._backupAreaInventory(this._entities);
       const integrationInventory = this._backupIntegrationInventory(this._entities);
+      // Version data is optional on older HA releases. Keep the existing
+      // inventory even if the manifest endpoint is unavailable.
+      try {
+        const manifests = await this._hass.callWS({type:"manifest/list"});
+        const versions = new Map(manifests.map(m=>[m.domain,m.version]));
+        for (const row of integrationInventory) row.version=versions.get(row.domain) || "";
+      } catch { /* An empty version denotes unknown. */ }
       const helpers = this._backupHelpers(this._entities);
       const stamp = createdAt.replace(/^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2}).*$/, "$1_$2-$3");
       const root = `entity-audit-backup-${stamp}/`;
@@ -1794,6 +1835,7 @@ class EntityAuditPanel extends HTMLElement {
 
   _filterToScannedDevice() {
     if (!this._scanMatchedDevice) return;
+    this._category="entities";
     this._recordActivity("scanned_device_filtered", "info", this._scanMatchedDevice.device_id);
     this._device = this._scanMatchedDevice.device_id;
     this._filter = "";
@@ -2065,7 +2107,24 @@ class EntityAuditPanel extends HTMLElement {
     return { ...roll, length, dpi: this._brotherPrinter === "vc500w" ? 313 : 300 };
   }
 
+  _printFields(entity) {
+    const values={IP:entity.ip_address,MAC:entity.mac_address,Manufacturer:entity.manufacturer,Area:entity.area_name};
+    return this._fields.filter(f=>!this._hidden.has(f)).map(f=>f+": "+(values[f] || "not available"));
+  }
+
+  // Rotation changes the feed direction without swapping the physical roll
+  // dimensions. Apply it consistently to PDF, preview and direct printing.
   _drawBrotherLabel(context, width, height, entity) {
+    if (!this._rotateLabel) return this._paintBrother(context,width,height,entity);
+    context.save();
+    try {
+      context.translate(width,height);
+      context.rotate(Math.PI);
+      this._paintBrother(context,width,height,entity);
+    } finally { context.restore(); }
+  }
+
+  _paintBrother(context, width, height, entity) {
     // Render in landscape for readable text, while keeping the PDF page in
     // physical roll orientation. Callers rotate portrait media before drawing.
     // The same full QR payload remains compatible with existing label scanning.
@@ -2102,7 +2161,7 @@ class EntityAuditPanel extends HTMLElement {
       // fields. This preserves MAC, manufacturer and area within the height.
       const title = this._fitLabelTitle(context, entity.device_name || entity.name,
         width - margin * 2, 2, Math.min(34, Math.round(height * 0.18)), 12);
-      context.fillStyle = "#000000";
+      context.fillStyle = this._brotherPrinter==="vc500w" ? this._ink : "#000000";
       context.font = `700 ${title.size}px Arial, sans-serif`;
       let cursor = margin;
       for (const line of title.lines) {
@@ -2110,10 +2169,9 @@ class EntityAuditPanel extends HTMLElement {
         context.fillText(line, margin, cursor);
         cursor += 3;
       }
-      const columns = [
-        [`IP: ${entity.ip_address}`, `MAC: ${entity.mac_address || "not available"}`],
-        [`Mfr: ${entity.manufacturer || "not available"}`, `Area: ${entity.area_name || "not available"}`],
-      ];
+      const fields=this._printFields(entity);
+      const columns=[fields.slice(0,2), fields.slice(2)];
+      context.fillStyle="#000000";
       const fontSize = Math.min(24, Math.round(height * 0.14));
       const columnWidth = (width - margin * 3) / 2;
       context.font = `600 ${fontSize}px Arial, sans-serif`;
@@ -2137,7 +2195,7 @@ class EntityAuditPanel extends HTMLElement {
     const qrSize = variant === "text_qr" ? Math.min(height - margin * 2, Math.floor(width * 0.44)) : 0;
     const textWidth = width - margin * 2 - (qrSize ? qrSize + margin : 0);
     const title = this._fitLabelTitle(context, entity.device_name || entity.name, textWidth, 2, Math.max(18, Math.floor(height * 0.15)), 18);
-    context.fillStyle = "#000000";
+      context.fillStyle = this._brotherPrinter==="vc500w" ? this._ink : "#000000";
     context.font = `700 ${title.size}px Arial, sans-serif`;
     let cursor = margin;
     for (const line of title.lines) {
@@ -2145,13 +2203,9 @@ class EntityAuditPanel extends HTMLElement {
       context.fillText(line, margin, cursor);
       cursor += 6;
     }
-    const fields = [
-      `IP: ${entity.ip_address}`,
-      `MAC: ${entity.mac_address || "not available"}`,
-      `Manufacturer: ${entity.manufacturer || "not available"}`,
-      `Area: ${entity.area_name || "not available"}`,
-    ];
-    const rowHeight = Math.max(1, (height - margin - cursor) / fields.length);
+    context.fillStyle="#000000";
+    const fields=this._printFields(entity);
+    const rowHeight = Math.max(1, (height - margin - cursor) / Math.max(1, fields.length));
     for (const field of fields) {
       let size = Math.max(14, Math.min(48, Math.floor(rowHeight * 0.72)));
       context.font = `600 ${size}px Arial, sans-serif`;
@@ -2478,6 +2532,12 @@ class EntityAuditPanel extends HTMLElement {
           model, roll: format.id, length_mm: format.length,
           image: this._brotherDirectImage(devices[index], format, model),
         });
+        // Accepted jobs may still be pending on the printer. Re-selecting
+        // a past job always requires a fresh explicit print action.
+        const sent=devices[index];
+        this._jobs.unshift({key:this._pickKey(sent),text:[new Date().toLocaleTimeString(),sent.device_name || sent.name,format.id,result.state].join(" · ")});
+        this._jobs.length=Math.min(50,this._jobs.length);
+        if(["completed","accepted"].includes(result.state)) this._printed.set(sent.device_id,sent.ip_address);
         if (result.state === "completed") completed += 1;
         else if (result.state === "accepted") accepted += 1;
         else {
@@ -2777,8 +2837,8 @@ class EntityAuditPanel extends HTMLElement {
           <button id="toggle-filters" class="filter-toggle" aria-expanded="${this._filtersOpen}">☰ Filters</button>
           <div class="ribbon-controls">
             <label class="select-wrap"><select id="category" aria-label="Category">
-              <option value="entities">Entities</option>
-              <option value="hacs">HACS repositories</option>
+              ${this._viewOptions()}<option value="entities">Entities</option>
+              <option value="hacs">Marketplace / HACS repositories</option>
               <option value="users">Users &amp; permissions</option>
               <option value="automations" ${kind === "automation" ? "selected" : ""}>Automations</option>
               <option value="scripts" ${kind === "script" ? "selected" : ""}>Scripts</option>
@@ -2865,24 +2925,26 @@ class EntityAuditPanel extends HTMLElement {
     const activeUsers = this._users.filter((item) => item.active).length;
     const administrators = this._users.filter((item) => item.role_key !== "user").length;
     const placeholder = isHacs
-      ? "Search HACS repositories…"
+      ? "Search Marketplace / HACS repositories…"
       : "Search user, role or group…";
-    const title = isHacs ? "HACS repositories" : "Users & permissions";
+    const title = isHacs ? "Marketplace / HACS repositories" : "Users & permissions";
     const status = (repository) => [
-      repository.update_available ? "Update available" : "Installed",
+      repository.update_available == null ? "Unknown" : repository.update_available ? "Update available" : "Installed",
+      repository.runtime_version && repository.installed_version &&
+        String(repository.runtime_version).replace(/^v/,"")!==String(repository.installed_version).replace(/^v/,"") ? "Version mismatch" : "",
       repository.restart_required ? "Restart required" : "",
     ].filter(Boolean).join(" · ");
     const table = isHacs ? `
       <table>
         <thead><tr><th>Repository</th><th>Category</th><th>Domain</th><th>Installed</th><th>Available</th><th>Status</th></tr></thead>
         <tbody>${rows.map((repository) => `<tr>
-          <td><div class="name">${this._escape(repository.name)}</div><div class="muted">${this._escape(repository.repository || "—")}</div>${repository.description ? `<div class="muted">${this._escape(repository.description)}</div>` : ""}</td>
+          <td><div class="name">${this._escape(repository.name)}</div><div class="muted">${/^[\w.-]+\/[\w.-]+$/.test(repository.repository) ? `<a href="https://github.com/${repository.repository}/releases" target="_blank" rel="noopener">${this._escape(repository.repository)}</a>` : "—"}</div>${repository.description ? `<div class="muted">${this._escape(repository.description)}</div>` : ""}</td>
           <td>${this._escape(repository.category || "—")}</td>
           <td>${this._escape(repository.domain || "—")}</td>
-          <td>${this._escape(repository.installed_version || "—")}</td>
+          <td>${this._escape(repository.installed_version || "—")}<div>Runtime: ${this._escape(repository.runtime_version || "—")}</div></td>
           <td>${this._escape(repository.available_version || "—")}</td>
           <td><span class="badge ${repository.update_available ? "update" : ""}">${this._escape(status(repository))}</span></td>
-        </tr>`).join("") || `<tr><td class="empty" colspan="6">${this._hacsAvailable === false ? "HACS is not available or has not finished loading." : "No matching HACS repositories"}</td></tr>`}</tbody>
+        </tr>`).join("") || `<tr><td class="empty" colspan="6">${this._hacsAvailable === false ? "Marketplace / HACS is not available or has not finished loading." : "No matching Marketplace / HACS repositories"}</td></tr>`}</tbody>
       </table>` : `
       <table>
         <thead><tr><th>User</th><th>Role</th><th>Access</th><th>Groups</th><th>Status</th><th>Scope</th></tr></thead>
@@ -2957,8 +3019,8 @@ class EntityAuditPanel extends HTMLElement {
           <button id="toggle-filters" class="filter-toggle" aria-expanded="${this._filtersOpen}">☰ Filters</button>
           <div class="ribbon-controls">
             <label class="select-wrap"><select id="category" aria-label="Category">
-              <option value="entities">Entities</option>
-              <option value="hacs" ${isHacs ? "selected" : ""}>HACS repositories</option>
+              ${this._viewOptions()}<option value="entities">Entities</option>
+              <option value="hacs" ${isHacs ? "selected" : ""}>Marketplace / HACS repositories</option>
               <option value="users" ${!isHacs ? "selected" : ""}>Users &amp; permissions</option>
               <option value="automations">Automations</option>
               <option value="scripts">Scripts</option>
@@ -3003,9 +3065,226 @@ class EntityAuditPanel extends HTMLElement {
     });
   }
 
+  // Selection is session-only. Pair the HA id with the IP so a reassigned
+  // address cannot silently redirect a previous choice to another device.
+  _pickKey(device) {
+    return JSON.stringify([device.device_id, device.ip_address]);
+  }
+
+  _labelBatch(rows) {
+    const visible = this._labelDevices(rows);
+    const chosen = visible.filter(d => this._picked.has(this._pickKey(d)));
+    const preview = (chosen.length ? chosen : visible).find(d => d.device_id === this._previewId) || chosen[0] || visible[0];
+    return {visible, chosen, preview};
+  }
+
+  // Draw only one sample, using the same artwork as the Brother PDF. Media
+  // dimensions are millimetres. Rotate portrait rolls for reading on screen.
+  async _previewLabel(device) {
+    const canvas = this.shadowRoot.querySelector("#sample");
+    if (!canvas || !device) return;
+    const message = this.shadowRoot.querySelector("#sample-note");
+    const request = this._previewRequest = Symbol();
+    try {
+      const {width, length, dpi} = this._brotherLabelFormat();
+      if (this._labelVariant !== "text") await this._loadQrLibrary();
+      if (!canvas.isConnected || request !== this._previewRequest) return;
+      canvas.width = Math.round(Math.max(width,length) * dpi / 25.4);
+      canvas.height = Math.round(Math.min(width,length) * dpi / 25.4);
+      this._drawBrotherLabel(canvas.getContext("2d"), canvas.width, canvas.height, device);
+      canvas.hidden = false;
+      message.textContent = `${device.device_name || device.name} · ${width} × ${length} mm · ${dpi} dpi`;
+    } catch (error) {
+      if (request !== this._previewRequest) return;
+      canvas.hidden = true;
+      message.textContent = error.message;
+    }
+  }
+
+  _issue(e) {
+    if (e.disabled) return "Disabled";
+    if (this._ignored.has(e.entity_id)) return "Ignored";
+    if (e.problem === "unknown" && ["button","input_button"].includes(e.domain)) return "Information";
+    if (e.problem === "unavailable" && Date.now() - Date.parse(e.last_changed) >= 86400000) return "Critical";
+    if (e.problem || e.recent_failures >= 3) return "Warning";
+    if (this._staleHours>0 && e.domain==="sensor" && Date.now()-Date.parse(e.last_changed) >= this._staleHours*3600000) return "Unchanged";
+    return "Healthy";
+  }
+
+  // Durations describe only intervals bounded by two recorded events. A
+  // truncated history cannot establish availability before the first event.
+  _historySummary() {
+    const events = this._history.slice().reverse();
+    const last = this._history.find(e => e.old_state != null && !["unknown","unavailable","missing"].includes(e.old_state));
+    return [1,7,30].map(days => {
+      const start = Date.now() - days * 86400000;
+      let total = 0, down = 0, failures = 0;
+      events.forEach((e,i) => {
+        const time = Date.parse(e.timestamp);
+        if (time >= start && e.type === "problem") failures++;
+        if (!i || time <= start || e.old_state !== events[i-1].new_state) return;
+        const span = time - Math.max(start, Date.parse(events[i-1].timestamp));
+        if (!(span > 0)) return;
+        total += span;
+        if (["unknown","unavailable","missing"].includes(e.old_state)) down += span;
+      });
+      return `${days}d · ${failures} recorded incidents · ${total ? (100 - down*100/total).toFixed(1)+"% available over "+(total/3600000).toFixed(2)+" h" : "no bounded interval"}`;
+    }).join("<br>") + "<br>Previous known value: " + this._escape(last?.old_state ?? "—") +
+      "<br>Estimate from up to 500 retained events. Gaps in auditing may affect results.";
+  }
+
+  // Reuse the sanitized export scanner only on request. Dynamic templates
+  // and inaccessible YAML cannot establish an exhaustive dependency list.
+  async _whereUsed(items) {
+    const ids = new Set(items.map(e => e.entity_id));
+    this._usage = "Checking references…";
+    this._render();
+    try {
+      const list = await this._hass.callWS({type:"entity_audit/list_automation_scripts"});
+      const matches = [];
+      let skipped = 0;
+      for (const kind of ["automation","script"]) {
+        const result = await this._getBackupConfigurationSnapshots(list.filter(e => e.kind === kind), kind);
+        skipped += result.errors.length;
+        for (const ref of this._backupObjectIndex(result.snapshots, kind)) {
+          if (ref.entities.some(id => ids.has(id)) || ref.devices.includes(items[0].device_id)) {
+            matches.push(`${ref.alias} (${ref.entity_id}, ${ref.status})`);
+          }
+        }
+      }
+      this._usage = `${items[0].device_name || items[0].name} · Static references: ${matches.join(" · ") || "none found"}. Unreadable: ${skipped}. Dynamic references may be omitted.`;
+    } catch (error) { this._usage = error.message; }
+    this._render();
+  }
+
+  _deviceCards(rows) {
+    const groups = new Map();
+    for (const e of rows) {
+      const key = e.device_id || e.entity_id;
+      if (!groups.has(key)) groups.set(key,[]);
+      groups.get(key).push(e);
+    }
+    this._cards = [...groups.values()].sort((a,b) => Number(this._stars.has(b[0].device_id)) - Number(this._stars.has(a[0].device_id)));
+    return this._cards.slice(0,this._shown).map((items,i) => {
+      const e = items.find(row => row.ip_address) || items[0];
+      const info = [e.manufacturer,e.model,e.area_name,e.ip_address,e.mac_address,...new Set(items.map(row => row.platform))];
+      return `<article class="card"><strong>${this._escape(e.device_name || e.name)}</strong>
+        <p>${this._escape(info.filter(Boolean).join(" · "))}</p>
+        ${e.device_id ? `<button data-star="${i}" aria-label="Toggle favorite">${this._stars.has(e.device_id)?"★":"☆"}</button>
+        <a href="/config/devices/device/${encodeURIComponent(e.device_id)}">Open device</a>
+        ${e.ip_address ? `<button data-label="${i}">Prepare label</button>` : ""}` : ""}
+        <button data-usage="${i}">Where used</button>
+        <p>${items.reduce((sum,row)=>sum+(row.recent_failures || 0),0)} recorded entity incidents in 24 h</p>
+        <details><summary>${items.length} entities · ${items.filter(r=>["Warning","Critical"].includes(this._issue(r))).length} issues</summary>
+        ${items.map(r=>`<div><button data-history="${this._escape(r.entity_id)}">${this._escape(r.entity_id)}</button>
+        ${this._issue(r)} ${r.problem && r.last_changed ? `· ${Math.max(0,Math.floor((Date.now()-Date.parse(r.last_changed))/60000))} min in state` : ""} · ${this._escape(r.state ?? "—")} · ${r.last_changed ? this._escape(new Date(r.last_changed).toLocaleString()) : "—"}
+        <button data-ignore="${this._escape(r.entity_id)}">${this._ignored.has(r.entity_id)?"Unignore":"Ignore"}</button></div>`).join("")}</details></article>`;
+    }).join("") || "No matching devices";
+  }
+
+  // Only accept the local, uncompressed format written by _createZip.
+  // Read bounded slices in memory, never extract paths or execute YAML.
+  async _readComparison(file) {
+    if (!file || file.size > 32*1024*1024) throw Error("Select an Entity Audit ZIP up to 32 MB.");
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const view = new DataView(bytes.buffer);
+    const decoder = new TextDecoder("utf-8",{fatal:true});
+    const entries = new Map();
+    let offset = 0;
+    while (view.getUint32(offset,true) === 0x04034b50) {
+      const size = view.getUint32(offset+18,true);
+      const end = offset+30+view.getUint16(offset+26,true);
+      const start = end+view.getUint16(offset+28,true);
+      const name = decoder.decode(bytes.subarray(offset+30,end)).split("/").slice(1).join("/");
+      const data = bytes.subarray(start,start+size);
+      if (view.getUint16(offset+8,true) || entries.has(name) || entries.size > 100 ||
+          data.length !== size || this._zipCrc32(data) !== view.getUint32(offset+14,true)) {
+        throw Error("Unsupported or damaged ZIP.");
+      }
+      entries.set(name,decoder.decode(data));
+      offset = start+size;
+    }
+    const manifest = JSON.parse(entries.get("manifest.json"));
+    if (manifest.export_format !== "entity-audit-backup" || manifest.export_format_version !== 1) throw Error("Expected Entity Audit format 1.");
+    const objects = new Map();
+    for (const kind of ["automations","scripts"]) {
+      for (const item of JSON.parse(entries.get("context/"+kind+".json"))) {
+        objects.set(item.entity_id, JSON.stringify(item));
+      }
+      objects.set("restore/"+kind+".yaml", entries.get("restore/"+kind+".yaml"));
+    }
+    // Quoted CSV can include commas, escaped quotes and embedded newlines.
+    for (const kind of ["entities","integrations"]) {
+      const csv = entries.get("inventory/"+kind+".csv").trim();
+      let quoted=false, value="", row=[], header;
+      for (let i=0;i<=csv.length;i++) {
+        const c=csv[i] ?? "\n";
+        if (c === '"') {
+          if (quoted && csv[i+1] === '"') { value+='"'; i++; }
+          else quoted=!quoted;
+        } else if (!quoted && (c === "," || c === "\n")) {
+          row.push(value.trimEnd());
+          value="";
+          if (c === ",") continue;
+          if (!header) header=row;
+          else if (row[0]) {
+            const field = kind === "entities" ? "ip_address" : "version";
+            objects.set(kind+"/"+row[0], row[header.indexOf(field)] ?? "");
+          }
+          row=[];
+        } else value+=c;
+      }
+    }
+    objects.set("Missing references",String(manifest.validation.missing_entities));
+    return objects;
+  }
+
+  _compare(before, after) {
+    const changes = [];
+    for (const id of new Set([...before.keys(), ...after.keys()])) {
+      if (!before.has(id)) changes.push("Added · "+id);
+      else if (!after.has(id)) changes.push("Removed · "+id);
+      else if (before.get(id)!==after.get(id)) {
+        const detail = /^(entities\/|integrations\/|Missing )/.test(id) ? " · "+before.get(id)+" → "+after.get(id) : "";
+        changes.push("Changed · "+id+detail);
+      }
+    }
+    return changes.join("\n") || "No differences in compared fields.";
+  }
+
+  // Local preferences are scoped to this HA user. Never persist printer
+  // addresses, QR payloads or pending jobs. Storage may be blocked on iOS.
+  _preferences(save=false) {
+    if (!this._hass?.user?.id) return;
+    const key="entity-audit.views."+this._hass.user.id;
+    try {
+      if (save) {
+        localStorage.setItem(key,JSON.stringify({stars:[...this._stars],ignored:[...this._ignored],filters:this._saved,columns:this._columns,view:this._category}));
+      } else {
+        const prefs=JSON.parse(localStorage.getItem(key) || "{}");
+        this._stars=new Set(prefs.stars);
+        this._ignored=new Set(prefs.ignored);
+        this._saved=prefs.filters || [];
+        this._columns=prefs.columns || [];
+        if (["labels","devices","overview","issues","entities"].includes(prefs.view)) this._category=prefs.view;
+      }
+    } catch { /* Continue with in-memory choices. */ }
+  }
+
+  _viewOptions() {
+    return Object.entries({labels:"Print labels",overview:"Overview",devices:"Devices",issues:"Issues",compare:"Compare ZIPs"})
+      .map(([id,name])=>'<option value="'+id+'" '+(this._category===id?"selected":"")+'>'+name+'</option>').join("");
+  }
+
   _render() {
     if (!this.shadowRoot) return;
-    if (this._category !== "entities") {
+    const labels=this._category==="labels";
+    const cards=["issues","devices"].includes(this._category);
+    const inventory=this._category==="entities";
+    const busy=this._printingLabels || this._buildingLabels;
+    const fieldsOpen=this.shadowRoot.querySelector(".brother-print details")?.open;
+    const pickScroll=this.shadowRoot.querySelector(".picks")?.scrollTop || 0;
+    if (["hacs","users","automations","scripts"].includes(this._category)) {
       this._renderSecondaryCategory();
       return;
     }
@@ -3041,10 +3320,12 @@ class EntityAuditPanel extends HTMLElement {
         || (this._audit === "enabled" ? entity.logging : !entity.logging);
       return matches && deviceMatches && manufacturerMatches && modelMatches && platformMatches
         && areaMatches && domainMatches && auditMatches
-        && (!this._problemOnly || entity.problem);
+        && (this._category!=="issues" || ["Critical","Warning","Unchanged"].includes(this._issue(entity)))
+        && (!inventory || !this._problemOnly || entity.problem);
     });
     const rowIndexes = new Map(rows.map((entity, index) => [entity.entity_id, index]));
-    const groups = this._groupRows(rows);
+    const groups = inventory ? this._groupRows(rows.slice(0,this._shown)) : [];
+    const {visible,chosen,preview}=this._labelBatch(rows);
     const problemCount = this._entities.filter((entity) => entity.problem).length;
 
     this.shadowRoot.innerHTML = `
@@ -3169,6 +3450,21 @@ class EntityAuditPanel extends HTMLElement {
           .label-detail dd { margin-bottom:7px; }
           .scanner-actions > * { flex:1 1 auto; }
         }
+        .workbench,.cards {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,360px),1fr));gap:16px}
+        .card {min-width:0;background:var(--card-background-color);border:1px solid var(--divider-color);border-radius:16px;padding:16px;overflow-wrap:anywhere}
+        .picks {overflow:auto;max-height:54vh;margin-top:12px}
+        .pick,.actions {display:flex;align-items:center;gap:12px;padding:10px 0}
+        .pick {border-top:1px solid var(--divider-color);cursor:pointer}
+        .pick:has(:checked) {background:var(--secondary-background-color)}
+        .pick input {flex-shrink:0}
+        .proof {background:var(--secondary-background-color);text-align:center;padding:12px;border-radius:12px}
+        #sample {max-width:100%;max-height:230px;box-shadow:0 2px 6px #0003}
+        #sample-note {font-size:14px;padding-top:8px}
+        #print-brother-labels:enabled {color:var(--text-primary-color,white);background:var(--primary-color)}
+        summary {padding:12px 0;cursor:pointer}
+        pre {white-space:pre-wrap}
+        @media(max-width:760px){.picks{max-height:26vh}.card{padding:10px}.workbench{grid-template-columns:1fr}}
+        ${this._columns.filter(c=>Number.isInteger(c)&&c>=2&&c<=6).map(c=>`tr:not(.group-row)>:nth-child(${c}){display:none}`).join("")}
       </style>
       <ha-top-app-bar-fixed ${this._narrow ? "narrow" : ""}>
         <span slot="title" class="system-title">${"Entity Audit"}</span>
@@ -3179,13 +3475,13 @@ class EntityAuditPanel extends HTMLElement {
           <button id="toggle-filters" class="filter-toggle" aria-expanded="${this._filtersOpen}">☰ ${"Filters"}</button>
           <div class="ribbon-controls">
             <label class="select-wrap"><select id="category" aria-label="Category">
-              <option value="entities" selected>Entities</option>
-              <option value="hacs">HACS repositories</option>
+              ${this._viewOptions()}<option value="entities" ${inventory?"selected":""}>Entities</option>
+              <option value="hacs">Marketplace / HACS repositories</option>
               <option value="users">Users &amp; permissions</option>
               <option value="automations">Automations</option>
               <option value="scripts">Scripts</option>
             </select></label>
-            <label class="select-wrap"><select id="group-by" aria-label="${"Group by"}">
+${inventory?`            <label class="select-wrap"><select id="group-by" aria-label="${"Group by"}">
               <option value="none" ${this._groupBy === "none" ? "selected" : ""}>${"No grouping"}</option>
               <option value="device" ${this._groupBy === "device" ? "selected" : ""}>${"By device"}</option>
               <option value="manufacturer" ${this._groupBy === "manufacturer" ? "selected" : ""}>${"By manufacturer"}</option>
@@ -3194,18 +3490,22 @@ class EntityAuditPanel extends HTMLElement {
               <option value="area" ${this._groupBy === "area" ? "selected" : ""}>${"By area"}</option>
               <option value="domain" ${this._groupBy === "domain" ? "selected" : ""}>${"By entity type"}</option>
             </select></label>
-            <label class="filter"><input id="problems" type="checkbox" ${this._problemOnly ? "checked" : ""}> ${"Problems only"}</label>
+            <label class="filter"><input id="problems" type="checkbox" ${this._problemOnly ? "checked" : ""}> ${"Problems only"}</label>`:""}
           </div>
         </div>
       <main>
         ${this._error ? `<div class="card problem">${this._escape(this._error)}</div>` : ""}
-        <section class="stats">
+${inventory?`        <section class="stats">
           <div class="stat"><b>${this._entities.length}</b>${"known entities"}</div>
           <div class="stat"><b>${this._entities.filter((e) => e.logging).length}</b>${"audited"}</div>
           <div class="stat"><b>${problemCount}</b>${"current problems"}</div>
-        </section>
+        </section>`:""}
         ${this._labelPdf ? `<section class="pdf-ready"><span>${this._escape(this._labelPdf.readyMessage || "The label PDF is ready.")}</span><a id="download-label-pdf" href="${this._escape(this._labelPdf.url)}" download="${this._escape(this._labelPdf.filename)}">${"Open or save PDF"}</a>${navigator.canShare && navigator.share ? `<button id="share-label-pdf">${"Share PDF"}</button>` : ""}<button id="discard-label-pdf">✕</button></section>` : ""}
         <section class="filter-panel ${this._filtersOpen ? "open" : ""}">
+          <div class="toolbar">
+            <button id="save-view">Save filter</button><select id="saved" aria-label="Saved filters"><option disabled selected>Saved filters</option><option value="-1">Reset filters</option>${this._saved.map((f,i)=>`<option value="${i}">${this._escape(f.name)}</option>`).join("")}</select>
+${inventory?`            <details><summary>Columns</summary>${["State","Device","Integration","Audit","History"].map((n,i)=>`<label><input type="checkbox" data-column="${i+2}" ${this._columns.includes(i+2)?"":"checked"}>${n}</label>`).join("")}</details>`:""}
+          </div>
 
           <div class="filters">
           <select id="device-filter" class="device-filter" aria-label="${"Filter by device"}">
@@ -3243,7 +3543,47 @@ class EntityAuditPanel extends HTMLElement {
           </select>
           </div>
         </section>
-        <!-- Akce jsou samostatné, aby byly na mobilu dostupné i při zavřených filtrech. -->
+        ${labels ? `<section class="workbench">
+          <div class="card">
+            <h2>Devices · ${chosen.length} selected / ${visible.length}</h2>
+            <div class="actions"><button id="pick-all">Select visible</button><button id="pick-none">Clear selection</button></div>
+            <div class="picks">${visible.map((d,i)=>`<label class="pick">
+              <input type="checkbox" data-pick="${i}" ${this._picked.has(this._pickKey(d))?"checked":""}>
+              <span><strong>${this._escape(d.device_name || d.name)}</strong><br>${this._escape([d.ip_address,d.area_name,d.manufacturer].filter(Boolean).join(" · "))}
+              ${this._printed.get(d.device_id) && this._printed.get(d.device_id)!==d.ip_address?" · IP changed":""}</span></label>`).join("") || "No matching devices with an IP address."}</div>
+            <small>One label per IP. Only visible checked devices will print.</small>
+          </div>
+          <div class="card">
+            <div class="proof"><canvas id="sample" hidden></canvas><div id="sample-note" role="status">${preview?"Preparing preview…":"Select a device"}</div></div>
+            <fieldset class="brother-print" ${busy?"disabled":""}><legend>Brother · PDF preview</legend>
+            <label class="select-wrap">Preview device<select id="preview-id">${(chosen.length?chosen:visible).map(d=>`<option value="${this._escape(d.device_id)}" ${d===preview?"selected":""}>${this._escape(d.device_name||d.name)}</option>`).join("")}</select></label>
+            <label class="select-wrap">Layout<select id="layout">${Object.entries({text:"Text",text_qr:"Text + QR",qr:"QR only"}).map(([v,n])=>`<option value="${v}" ${this._labelVariant===v?"selected":""}>${n}</option>`).join("")}</select></label>
+                        <label class="select-wrap">Printer<select id="brother-printer" ${this._buildingLabels || this._printingLabels ? "disabled" : ""}><option value="ql820nwb" ${this._brotherPrinter === "ql820nwb" ? "selected" : ""}>Brother QL-820NWB</option><option value="vc500w" ${this._brotherPrinter === "vc500w" ? "selected" : ""}>Brother VC-500W</option></select></label>
+            <label class="select-wrap">${this._brotherPrinter === "vc500w" ? "CZ roll" : "DK roll"}<select id="brother-roll" ${this._buildingLabels || this._printingLabels ? "disabled" : ""}>${this._brotherRollOptions().map((roll) => `<option value="${roll.id}" ${roll.id === this._brotherRoll ? "selected" : ""}>${roll.name}</option>`).join("")}</select></label>
+            ${this._brotherRollOptions().find((roll) => roll.id === this._brotherRoll)?.length === null ? `<label>Cut length (mm)<input id="brother-length" type="number" min="30" max="300" step="1" value="${this._escape(this._brotherLength)}" ${this._buildingLabels || this._printingLabels ? "disabled" : ""}></label>` : ""}
+            ${this._brotherPrinter==="vc500w"?`<label class="select-wrap">Title color<select id="ink">${["Black","Blue","Green","Red"].map(c=>`<option ${this._ink===c?"selected":""}>${c}</option>`).join("")}</select></label>`:""}
+            <label class="select-wrap">Orientation<select id="orientation"><option>Normal</option><option ${this._rotateLabel?"selected":""}>Rotate 180°</option></select></label>
+            <details><summary>Text fields · QR always contains all fields</summary>
+            ${this._fields.map((f,i)=>`<div><input aria-label="${f}" type="checkbox" data-field="${i}" ${this._hidden.has(f)?"":"checked"}>${f} <button data-up="${i}" ${i?"":"disabled"}>Move up</button></div>`).join("")}</details>
+            <button id="print-brother-labels" ${!chosen.length || !this._brotherPrinters[this._brotherPrinter] || this._loading || this._error?"disabled":""}>Print ${chosen.length} label${chosen.length===1?"":"s"}</button>
+            <button id="download-brother-labels" ${!chosen.length?"disabled":""}>Brother PDF</button>
+            <button id="download-labels" ${!chosen.length?"disabled":""}>A4 PDF</button>
+            <p>Text fields and color apply to Brother only. Narrow rolls below 25 mm require text. Print PDFs at 100%.</p>
+                        ${!this._brotherPrinters[this._brotherPrinter] ? "<p>To enable direct printing, configure this printer's IP address or hostname in Settings → Devices &amp; services → Entity Audit → Configure.</p>" : ""}
+            </fieldset>
+                        ${this._printingLabels ? `<button id="stop-brother-print">Stop after current label</button>` : ""}
+            <p role="status" aria-live="polite">${this._escape(this._printStatus)}</p>
+            <details><summary>Print history · this session</summary>
+            ${this._jobs.map((j,i)=>`<p>${this._escape(j.text)} <button data-repeat="${i}" ${busy?"disabled":""}>Select again</button></p>`).join("") || "No print requests yet."}</details>
+          </div></section>` : ""}
+        ${this._category==="overview"?`<section class="stats">${[["devices","Devices",new Set(rows.map(e=>e.device_id).filter(Boolean)).size],["labels","Printable",visible.length],["issues","Needs attention",rows.filter(e=>["Critical","Warning"].includes(this._issue(e))).length],["entities","Entities",rows.length],["hacs","Marketplace","↗"],["compare","Compare ZIPs","↗"]].map(([key,title,value])=>`<button data-view="${key}" class="stat"><b>${value}</b>${title}</button>`).join("")}</section>
+        <h3>Recent state changes</h3>${rows.filter(e=>e.last_changed).sort((a,b)=>b.last_changed.localeCompare(a.last_changed)).slice(0,10).map(e=>`<p>${this._escape(e.name)} · ${this._escape(new Date(e.last_changed).toLocaleString())}</p>`).join("")}`:""}
+        ${this._category==="compare"?`<section class="card"><h2>Compare configuration snapshots</h2><p>Choose two original Entity Audit ZIPs. Compared locally by entity ID, IP, integration version, object index, restore file and missing reference count.</p>
+        <p>Before <input type="file" id="before" accept=".zip"></p><p>After <input type="file" id="after" accept=".zip"></p><button id="compare">Compare</button><pre id="result" role="status"></pre></section>`:""}
+        ${this._category==="issues"?`<label>Also show sensors unchanged for at least <input id="unchanged" type="number" min="0" max="8760" value="${this._staleHours || 0}"> hours (0 disables). Stable values do not prove a fault.</label>`:""}
+        ${cards?`<p>${this._escape(this._usage || "")}</p><div class="cards">${this._deviceCards(rows)}</div>`:""}
+
+${inventory?`        <!-- Akce jsou samostatné, aby byly na mobilu dostupné i při zavřených filtrech. -->
           <details class="print-options" ${this._printOptionsOpen ? "open" : ""}><summary>Actions: audit, export and labels</summary>
           <p class="action-heading">Audit displayed entities</p>
           <div class="toolbar">
@@ -3280,8 +3620,8 @@ class EntityAuditPanel extends HTMLElement {
           <table>
             <thead><tr><th>${"Entity"}</th><th>${"State"}</th><th>${"Device"}</th><th>${"Integration"}</th><th>${"Audit"}</th><th>${"History"}</th></tr></thead>
             <tbody>${groups.map((group) => `${this._groupBy !== "none" ? `
-              <tr class="group-row"><td colspan="6">${this._escape(group.label)}<span class="group-summary">${group.rows.length} ${"entities"} · ${group.rows.filter((entity) => entity.problem).length} ${"problems"} · ${group.rows.filter((entity) => entity.logging).length} ${"audited"}</span></td></tr>` : ""}
-              ${group.rows.map((entity) => {
+              <tr class="group-row"><td colspan="6"><button data-fold="${this._escape(group.key)}">${this._escape(group.label)}</button><span class="group-summary">${group.rows.length} ${"entities"} · ${group.rows.filter((entity) => entity.problem).length} ${"problems"} · ${group.rows.filter((entity) => entity.logging).length} ${"audited"}</span></td></tr>` : ""}
+              ${(this._groupBy !== "none" && this._folded.has(group.key) ? [] : group.rows).map((entity) => {
                 const index = rowIndexes.get(entity.entity_id);
                 return `<tr>
                   <td><div class="name">${this._escape(entity.name)}</div><div class="entity-id">${this._escape(entity.entity_id)}${entity.disabled ? ` · ${"disabled"}` : ""}</div>
@@ -3296,7 +3636,8 @@ class EntityAuditPanel extends HTMLElement {
                 </tr>`;
               }).join("")}`).join("") || `<tr><td class="empty" colspan="6">${"No matching entities"}</td></tr>`}</tbody>
           </table>
-        </div>
+        </div>`:""}
+${(cards ? this._cards.length : inventory ? rows.length : 0)>this._shown?`<button id="more">Show more</button>`:""}
       </main>
       ${this._labelEditor ? `<dialog class="label-editor" aria-label="Návrh štítku">
         <div class="dialog-head"><h2>Návrh štítku</h2><button id="label-editor-close" aria-label="Zavřít">✕</button></div>
@@ -3314,7 +3655,7 @@ class EntityAuditPanel extends HTMLElement {
         </div></dialog>` : ""}
       ${this._selected ? `<dialog open>
         <div class="dialog-head"><div><h2>${this._escape(this._selected.name)}</h2><div class="entity-id">${this._escape(this._selected.entity_id)}</div></div><button id="clear">${"Clear history"}</button><button id="close">✕</button></div>
-        <div class="dialog-body">
+        <div class="dialog-body">${this._historySummary()}
           ${this._history.map((event) => `<div class="history"><span>${this._escape(new Date(event.timestamp).toLocaleString())}</span><span class="event-${this._escape(event.type)}">${this._escape(event.type)}</span><span>${this._escape(event.old_state ?? "—")} → ${this._escape(event.new_state ?? "—")}</span></div>`).join("") || `<div class="empty">${"No records yet"}</div>`}
         </div>
       </dialog>` : ""}
@@ -3322,6 +3663,93 @@ class EntityAuditPanel extends HTMLElement {
     `;
 
     this.shadowRoot.querySelector("#open-scanner")?.addEventListener("click", () => this._startScanner());
+    // Bind controls after each shadow DOM replacement. Keep the picker scroll
+    // position on mobile, and never send a job as a side effect of preview.
+    const root=this.shadowRoot;
+    const on=(selector,type,handler)=>root.querySelectorAll(selector).forEach(el=>el.addEventListener(type,()=>handler(el)));
+    const redraw=()=>{this._revokeLabelPdf(); this._render();};
+    // A previous PDF must not be presented as the current selection.
+    if (labels) {
+      root.querySelector("#search")?.addEventListener("input",()=>this._revokeLabelPdf(),true);
+      root.querySelector(".filters")?.addEventListener("change",()=>this._revokeLabelPdf(),true);
+    }
+    if (labels) {
+      if (fieldsOpen) root.querySelector(".brother-print details").open=true;
+      root.querySelector(".picks")?.scrollTo(0,pickScroll);
+      this._previewLabel(preview);
+    }
+    on("[data-pick]","change",el=>{
+      const d=visible[el.dataset.pick];
+      this._picked[el.checked?"add":"delete"](this._pickKey(d));
+      if(el.checked) this._previewId=d.device_id;
+      redraw();
+    });
+    on("#pick-all","click",()=>{visible.forEach(d=>this._picked.add(this._pickKey(d))); redraw();});
+    on("#pick-none","click",()=>{this._picked.clear(); redraw();});
+    on("#orientation","change",el=>{this._rotateLabel=el.selectedIndex===1;redraw();});
+    on("#layout","change",el=>{this._labelVariant=el.value;redraw();});
+    on("#ink","change",el=>{this._ink=el.value;redraw();});
+    on("#preview-id","change",el=>{this._previewId=el.value;this._render();});
+    on("[data-field]","change",el=>{this._hidden[el.checked?"delete":"add"](this._fields[el.dataset.field]);redraw();});
+    on("[data-up]","click",el=>{
+      const i=Number(el.dataset.up);
+      if(i>0) this._fields.splice(i-1,0,this._fields.splice(i,1)[0]);
+      redraw();
+    });
+    on("[data-repeat]","click",el=>{
+      const job=this._jobs[el.dataset.repeat];
+      const device=visible.find(d=>this._pickKey(d)===job.key);
+      if(!device) return alert("Device hidden, missing or IP changed. Check the filters and select it manually.");
+      this._picked=new Set([job.key]);
+      redraw();
+    });
+    on("[data-view]","click",el=>this._setCategory(el.dataset.view));
+    on("[data-star]","click",el=>{
+      const id=this._cards[el.dataset.star][0].device_id;
+      this._stars[this._stars.has(id)?"delete":"add"](id);
+      this._preferences(true);this._render();
+    });
+    on("[data-ignore]","click",el=>{
+      const id=el.dataset.ignore;
+      this._ignored[this._ignored.has(id)?"delete":"add"](id);
+      this._preferences(true);this._render();
+    });
+    on("[data-label]","click",el=>{
+      const device=this._cards[el.dataset.label].find(e=>e.ip_address);
+      this._picked=new Set([this._pickKey(device)]);
+      this._setCategory("labels");
+    });
+    on("[data-history]","click",el=>this._open(rows.find(e=>e.entity_id===el.dataset.history)));
+    on("[data-usage]","click",el=>this._whereUsed(this._cards[el.dataset.usage]));
+    on("#unchanged","change",el=>{this._staleHours=Math.min(8760,Math.max(0,Number(el.value)||0));this._render();});
+    on("#more","click",()=>{this._shown+=100;this._render();});
+    on("#compare","click",async()=>{
+      const out=root.querySelector("#result");
+      try {
+        const files=await Promise.all(["before","after"].map(id=>this._readComparison(root.querySelector("#"+id).files[0])));
+        out.textContent=this._compare(...files);
+      } catch {out.textContent="Select two valid original Entity Audit format 1 ZIPs (32 MB each at most).";}
+    });
+    const keys=["_filter","_manufacturer","_area","_model","_platform","_device","_domain","_audit","_problemOnly"];
+    on("#save-view","click",()=>{
+      const name=prompt("Name this filter");
+      if(!name?.trim()) return;
+      this._saved=[...this._saved.filter(f=>f.name!==name),{name,values:keys.map(k=>this[k])}].slice(-30);
+      this._preferences(true);this._render();
+    });
+    on("#saved","change",el=>{
+      keys.forEach((key,i)=>this[key]=this._saved[el.value]?.values[i] ?? (key==="_problemOnly"?false:""));
+      redraw();
+    });
+    on("[data-column]","change",el=>{
+      const id=Number(el.dataset.column);
+      this._columns=el.checked?this._columns.filter(c=>c!==id):[...this._columns,id];
+      this._preferences(true);this._render();
+    });
+    on("[data-fold]","click",el=>{
+      const key=el.dataset.fold;
+      this._folded[this._folded.has(key)?"delete":"add"](key);this._render();
+    });
     this.shadowRoot.querySelector("#refresh")?.addEventListener("click", () => this._refreshCurrentCategory());
     this.shadowRoot.querySelector("#toggle-filters")?.addEventListener("click", () => {
       this._filtersOpen = !this._filtersOpen;
@@ -3350,23 +3778,28 @@ class EntityAuditPanel extends HTMLElement {
     this.shadowRoot.querySelector("#bulk-enable")?.addEventListener("click", () => this._bulkSet(rows, true));
     this.shadowRoot.querySelector("#bulk-disable")?.addEventListener("click", () => this._bulkSet(rows, false));
     this.shadowRoot.querySelector("#export")?.addEventListener("click", () => this._exportCsv(rows));
-    this.shadowRoot.querySelector("#download-labels")?.addEventListener("click", () => this._downloadLabelsPdf(rows));
+    this.shadowRoot.querySelector("#download-labels")?.addEventListener("click", () => this._downloadLabelsPdf(inventory ? rows : chosen));
     this.shadowRoot.querySelector("#brother-roll")?.addEventListener("change", (event) => {
+      this._revokeLabelPdf();
       this._brotherRoll = event.target.value;
       this._render();
     });
     this.shadowRoot.querySelector("#brother-printer")?.addEventListener("change", (event) => {
+      this._revokeLabelPdf();
       this._brotherPrinter = event.target.value;
-      this._brotherRoll = this._brotherRollOptions()[0].id;
+      this._brotherRoll = this._brotherRollOptions().find(r=>r.width>=25).id;
       this._render();
     });
     this.shadowRoot.querySelector("#brother-length")?.addEventListener("input", (event) => {
       this._brotherLength = event.target.value;
+      this._revokeLabelPdf();
+      this._previewLabel(preview);
     });
-    this.shadowRoot.querySelector("#download-brother-labels")?.addEventListener("click", () => this._downloadBrotherLabelsPdf(rows));
+    this.shadowRoot.querySelector("#download-brother-labels")?.addEventListener("click", () => this._downloadBrotherLabelsPdf(inventory ? rows : chosen));
     this.shadowRoot.querySelector("#print-brother-labels")?.addEventListener("click", () => {
       this._printEntityId = null;
-      this._printBrotherLabels(rows);
+      const batch = inventory ? this._labelDevices(rows) : chosen;
+      if (batch.length === 1 || confirm(`Print ${batch.length} labels?`)) this._printBrotherLabels(batch);
     });
     this.shadowRoot.querySelector("#stop-brother-print")?.addEventListener("click", () => { this._stopPrintRun = true; });
     this.shadowRoot.querySelector("#share-label-pdf")?.addEventListener("click", () => this._shareLabelPdf());
@@ -3414,6 +3847,6 @@ class EntityAuditPanel extends HTMLElement {
   }
 }
 
-if (!customElements.get("entity-audit-panel-v0332")) {
-  customElements.define("entity-audit-panel-v0332", EntityAuditPanel);
+if (!customElements.get("entity-audit-panel-v040")) {
+  customElements.define("entity-audit-panel-v040", EntityAuditPanel);
 }

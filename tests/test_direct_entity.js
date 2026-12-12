@@ -123,6 +123,7 @@ require("../custom_components/entity_audit/frontend/entity-audit-panel.js");
   assert.match(real._printStatus, /dvěma štítky/);
   // Panel musí po změně filtrů stále vykreslit sbalené volby i vybraný pár.
   const view = new global.Panel();
+  view._category = "entities";
   view._entities = [entity, secondDevice];
   view._labelPair = new Map([[entity.entity_id, "entity"], [secondDevice.entity_id, "device"]]);
   view._render();

@@ -1,7 +1,7 @@
 """Constants for Entity Audit."""
 
 DOMAIN = "entity_audit"
-INTEGRATION_VERSION = "0.3.34"
+INTEGRATION_VERSION = "0.4.0"
 BACKUP_EXPORT_FORMAT_VERSION = 1
 STORAGE_KEY = f"{DOMAIN}.storage"
 STORAGE_VERSION = 1
@@ -73,7 +73,6 @@ PROBLEM_STATES = {"unavailable", "unknown"}
 PANEL_URL = "/entity_audit/entity-audit-panel.js"
 QR_LIBRARY_URL = "/entity_audit/qrcode.js"
 QR_READER_LIBRARY_URL = "/entity_audit/jsQR.js"
-# Samostatná verze modulu i názvu prvku zabrání použití starého panelu
-# z cache prohlížeče po nasazení editoru štítků.
-PANEL_MODULE_URL = f"{PANEL_URL}?v=0.3.34"
-PANEL_ELEMENT = "entity-audit-panel-v0332"
+# Refresh both the browser module and the registered element after upgrade.
+PANEL_MODULE_URL = f"{PANEL_URL}?v=0.4.0"
+PANEL_ELEMENT = "entity-audit-panel-v040"

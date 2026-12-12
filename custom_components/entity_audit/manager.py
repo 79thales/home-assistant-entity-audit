@@ -243,6 +243,7 @@ class EntityAuditManager:
         registry = er.async_get(self.hass)
         device_registry = dr.async_get(self.hass)
         area_registry = ar.async_get(self.hass)
+        incident_cutoff = (dt_util.utcnow() - timedelta(days=1)).isoformat()
         registry_entries = {entry.entity_id: entry for entry in registry.entities.values()}
         entity_ids = set(registry_entries) | set(self.hass.states.async_entity_ids())
         config_entry_data: dict[str, Any] = {}
@@ -338,6 +339,11 @@ class EntityAuditManager:
                     "disabled": disabled,
                     "logging": entity_id in self._enabled,
                     "problem": problem,
+                    # Count retained starts only, never infer missing events.
+                    "recent_failures": sum(
+                        1 for event in reversed(self._history.get(entity_id, [])[-500:])
+                        if event.get("type") == "problem" and event["timestamp"] >= incident_cutoff
+                    ),
                     "event_count": len(self._history.get(entity_id, [])),
                     "last_changed": state.last_changed.isoformat() if state else None,
                 }
@@ -346,11 +352,32 @@ class EntityAuditManager:
 
     @callback
     def get_hacs_repositories(self) -> dict[str, Any]:
-        """Return installed HACS repositories when HACS is available.
+        """Prefer Marketplace update metadata, retaining legacy HACS support.
 
         HACS is optional, so this uses only the already-loaded HACS runtime data
         and never imports HACS or reads its private storage files.
         """
+        # Marketplace exposes update entities. Only include its own registry
+        # entries and public version metadata. No manager storage is accessed.
+        # Fall back to the legacy repository API on installations using HACS.
+        if "marketplace" in self.hass.config.components:
+            registry = er.async_get(self.hass)
+            updates = []
+            for entry in registry.entities.values():
+                if entry.platform != "marketplace" or not entry.entity_id.startswith("update."):
+                    continue
+                state = self.hass.states.get(entry.entity_id)
+                attrs = state.attributes if state else {}
+                updates.append({
+                    "name": attrs.get("friendly_name") or entry.name or entry.original_name or entry.entity_id,
+                    "category": "Marketplace",
+                    "release_url": attrs.get("release_url"),
+                    "installed_version": attrs.get("installed_version"),
+                    "available_version": attrs.get("latest_version"),
+                    "update_available": state.state == STATE_ON if state and state.state in (STATE_ON, STATE_OFF) else None,
+                    "restart_required": None,
+                })
+            return {"available": True, "repositories": sorted(updates, key=lambda row: row["name"].casefold())}
         hacs = self.hass.data.get("hacs")
         repositories = getattr(hacs, "repositories", None)
         if repositories is None:

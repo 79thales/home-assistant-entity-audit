@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.0 – 2026-12-12
+
+### English
+
+- Start in Print labels and choose individual devices or select all visible devices. The new view starts with no devices checked and creates one label per IP address.
+- Preview Brother PDF artwork, reorder or hide text fields, rotate labels by 180 degrees and choose a title color on the VC-500W. QR codes retain the full label data. Direct printing uses the printer's printable area, so margins may differ.
+- Review recent print results and reselect a device during the current session. A printer acknowledgement does not guarantee physical delivery.
+- Explore devices, issues and recorded incidents. Save filters, mark favorites and inspect static references in readable automations and scripts.
+- Compare two original format 1 snapshot ZIPs locally. Changes to restore YAML are reported at file level.
+- Show Marketplace update entities and match installed versions against available runtime manifests. Legacy HACS remains supported.
+
 ## 0.3.34 – 2026-11-28
 
 ### Čeština

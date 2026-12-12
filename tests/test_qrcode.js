@@ -676,7 +676,39 @@ async function testDirectBrotherPrint() {
 
 testCameraWaitTimeout();
 testEditorNavigation();
-testZipPackage().then(testInvalidConfigurationResponseFailsCollection).then(testConfigurationBackupContainsValidatedSnapshot).then(testCameraRequestUsesTheOriginalTap).then(testBrotherLabelMedia).then(testDirectBrotherPrint).catch((error) => {
+// Synthetic devices only. Switching filters must not print hidden labels,
+// and a reassigned IP must not inherit another device's checked state.
+async function testWorkspace() {
+  const assert = require("node:assert/strict");
+  const p = new global.EntityAuditPanel();
+  const a = {name:"Router",domain:"sensor",device_id:"a",entity_id:"sensor.a",ip_address:"192.0.2.1"};
+  const b = {...a, device_id:"b",entity_id:"sensor.b",ip_address:"192.0.2.2"};
+  p._entities=[a,{...a,entity_id:"sensor.c"},b];
+  p._previewLabel=()=>{};
+  p._render();
+  assert.match(p.shadowRoot.innerHTML,/Print 0 labels/);
+  assert.equal(p._labelBatch(p._entities).visible.length,2);
+  p._picked.add(p._pickKey(a));
+  assert.deepEqual(p._labelBatch(p._entities).chosen,[a]);
+  assert.equal(p._labelBatch([b,{...b,ip_address:a.ip_address}]).chosen.length,0);
+  assert.equal(p._issue({problem:"unknown",domain:"button"}),"Information");
+  for (const view of ["overview","devices","issues","compare","entities"]) {
+    await p._setCategory(view);
+    assert.ok(p.shadowRoot.innerHTML.includes("Print labels"));
+  }
+  const zip=p._createZip(Object.entries({
+    "manifest.json":JSON.stringify({export_format:"entity-audit-backup",export_format_version:1,validation:{missing_entities:0}}),
+    "context/automations.json":"[]","context/scripts.json":"[]",
+    "inventory/entities.csv":p._backupCsvText(["entity_id","name","ip_address"],[["sensor.a","A,B",a.ip_address]]),
+    "inventory/integrations.csv":p._backupCsvText(["domain","version"],[["x","1"]])
+  }).map(([name,content])=>({name:"backup/"+name,content})));
+  const before=await p._readComparison(zip);
+  assert.equal(before.get("entities/sensor.a"),a.ip_address);
+  assert.match(p._compare(before,new Map(before).set("entities/sensor.a",b.ip_address)),/192.0.2.2/);
+  await assert.rejects(p._readComparison(new Blob(["broken"])));
+}
+
+testWorkspace().then(testZipPackage).then(testInvalidConfigurationResponseFailsCollection).then(testConfigurationBackupContainsValidatedSnapshot).then(testCameraRequestUsesTheOriginalTap).then(testBrotherLabelMedia).then(testDirectBrotherPrint).catch((error) => {
   console.error(error);
   process.exitCode = 1;
 });
